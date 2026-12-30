@@ -19,7 +19,6 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\assimp_stubs.cpp" />
     <ClCompile Include="src\Camera.cpp" />
     <ClCompile Include="src\DX12Renderer.cpp" />
     <ClCompile Include="src\ImguiWrapper.cpp" />
@@ -80,96 +79,86 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;_DEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions);NOMINMAX;WIN32_LEAN_AND_MEAN;</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>
-        $(SolutionDir)libs;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/directx;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/glm;
-        %(AdditionalIncludeDirectories)
-      </AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)libs;$(ProjectDir)libs\assimp\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>
-        d3d12.lib;dxgi.lib;dxguid.lib;%(AdditionalDependencies)
-      </AdditionalDependencies>
+        d3d12.lib;dxgi.lib;dxguid.lib;%(AdditionalDependencies);
+      d3dcompiler.lib;comdlg32.lib;</AdditionalDependencies>
     </Link>
-  </ItemDefinitionGroup>
+  <PostBuildEvent><Command>if not exist "$(OutDir)shaders" mkdir "$(OutDir)shaders"
+copy /Y "$(ProjectDir)shaders\*.hlsl" "$(OutDir)shaders" &gt;nul</Command></PostBuildEvent></ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions);NOMINMAX;WIN32_LEAN_AND_MEAN;</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>
-        $(SolutionDir)libs;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/directx;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/glm;
-        %(AdditionalIncludeDirectories)
-      </AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)libs;$(ProjectDir)libs\assimp\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>
-        d3d12.lib;dxgi.lib;dxguid.lib;%(AdditionalDependencies)
-      </AdditionalDependencies>
+        d3d12.lib;dxgi.lib;dxguid.lib;%(AdditionalDependencies);
+      d3dcompiler.lib;comdlg32.lib;</AdditionalDependencies>
     </Link>
-  </ItemDefinitionGroup>
+  <PostBuildEvent><Command>if not exist "$(OutDir)shaders" mkdir "$(OutDir)shaders"
+copy /Y "$(ProjectDir)shaders\*.hlsl" "$(OutDir)shaders" &gt;nul</Command></PostBuildEvent></ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions);USE_ASSIMP;NOMINMAX;WIN32_LEAN_AND_MEAN;</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>
-        $(SolutionDir)libs;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/directx;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/glm;
-        %(AdditionalIncludeDirectories)
-      </AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)libs;$(ProjectDir)libs\assimp\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>
-        d3d12.lib;dxgi.lib;dxguid.lib;%(AdditionalDependencies)
-      </AdditionalDependencies>
-    </Link>
-  </ItemDefinitionGroup>
+      <AdditionalDependencies>assimp.lib;
+        d3d12.lib;dxgi.lib;dxguid.lib;%(AdditionalDependencies);
+      d3dcompiler.lib;comdlg32.lib;</AdditionalDependencies>
+    <AdditionalLibraryDirectories>$(ProjectDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories></Link>
+  <PostBuildEvent><Command>if not exist "$(OutDir)shaders" mkdir "$(OutDir)shaders"
+copy /Y "$(ProjectDir)shaders\*.hlsl" "$(OutDir)shaders" &gt;nul
+if exist "$(ProjectDir)libs\assimp\bin\assimp-vc143-mt.dll" copy /Y "$(ProjectDir)libs\assimp\bin\assimp-vc143-mt.dll" "$(OutDir)" &gt;nul</Command></PostBuildEvent></ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;_CONSOLE;UNICODE;_UNICODE;ASSIMP_BUILD_STATIC_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;UNICODE;_UNICODE;%(PreprocessorDefinitions);USE_ASSIMP;NOMINMAX;WIN32_LEAN_AND_MEAN;</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>
-        $(SolutionDir)libs;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/directx;
-        C:/Users/Mahdi/source/repos/Mahdiisdumbs-Render-Engine/libs/glm;
-        %(AdditionalIncludeDirectories)
-      </AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)libs;$(ProjectDir)libs\assimp\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>d3d12.lib;dxgi.lib;dxguid.lib;assimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d12.lib;dxgi.lib;dxguid.lib;assimp.lib;%(AdditionalDependencies);d3dcompiler.lib;comdlg32.lib;</AdditionalDependencies>
       <ShowProgress>LinkVerboseCLR</ShowProgress>
       <Driver>NotSet</Driver>
       <SuppressStartupBanner>false</SuppressStartupBanner>
-    </Link>
-  </ItemDefinitionGroup>
+    <AdditionalLibraryDirectories>$(ProjectDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories></Link>
+  <PostBuildEvent><Command>if not exist "$(OutDir)shaders" mkdir "$(OutDir)shaders"
+copy /Y "$(ProjectDir)shaders\*.hlsl" "$(OutDir)shaders" &gt;nul
+if exist "$(ProjectDir)libs\assimp\bin\assimp-vc143-mt.dll" copy /Y "$(ProjectDir)libs\assimp\bin\assimp-vc143-mt.dll" "$(OutDir)" &gt;nul</Command></PostBuildEvent></ItemDefinitionGroup>
+  <ItemGroup>
+    <None Include="shaders\BasicVS.hlsl" />
+    <None Include="shaders\BasicPS.hlsl" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

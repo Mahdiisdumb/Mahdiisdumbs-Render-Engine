@@ -8,9 +8,12 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 #include <iostream>
 #include <DbgHelp.h>
-#define USE_ASSIMP
+#include <commdlg.h>
+#include <chrono>
+#include <algorithm>
 
 #pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 static LONG WINAPI MyExceptionFilter(EXCEPTION_POINTERS* pExceptionPointers) {
     // Write a minidump to disk for post-mortem analysis
@@ -27,6 +30,8 @@ static LONG WINAPI MyExceptionFilter(EXCEPTION_POINTERS* pExceptionPointers) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+static DX12Renderer* g_rendererForResize = nullptr;
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Forward messages to ImGui only when UI mode is enabled and ImGui is initialized
     extern bool g_uiMode;
@@ -35,6 +40,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return TRUE;
     }
     switch (msg) {
+    case WM_SIZE:
+        if (g_rendererForResize && wParam != SIZE_MINIMIZED) {
+            const UINT newWidth = LOWORD(lParam);
+            const UINT newHeight = HIWORD(lParam);
+            if (!g_rendererForResize->Resize(newWidth, newHeight))
+                std::cerr << "Window resize could not recreate the swap-chain targets.\n";
+        }
+        return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -45,12 +58,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int main() {
     try {
         SetUnhandledExceptionFilter(MyExceptionFilter);
-        // Ensure ImGui global exists
         g_uiMode = false;
-        // Global UI interaction toggle. When true, ImGui handles input and scene is not controlled.
-        static bool g_uiMode_local = false;
-        // expose to ImGuiWrapper/global via external linkage in this translation unit
-        g_uiMode = g_uiMode_local;
         HINSTANCE hInstance = GetModuleHandle(nullptr);
 
         // Register window class
@@ -116,19 +124,28 @@ int main() {
         }
 
         // Initialize ImGui (optional)
-        if (!ImGuiWrapper::Init(hwnd, renderer.GetDevice(), renderer.GetCommandQueue(), DXGI_FORMAT_R8G8B8A8_UNORM)) {
-            std::cerr << "ImGui initialization failed or disabled; UI will be unavailable.\n";
-        }
+        const bool imguiReady = ImGuiWrapper::Init(
+            hwnd, renderer.GetDevice(), renderer.GetCommandQueue(), DXGI_FORMAT_R8G8B8A8_UNORM);
+        if (!imguiReady)
+            std::cerr << "ImGui initialization failed; continuing without the editor UI.\n";
 
         // Main message loop
         MSG msg = {};
+        auto previousFrameTime = std::chrono::steady_clock::now();
         while (msg.message != WM_QUIT) {
             if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
             }
             else {
-                ImGuiWrapper::NewFrame();
+                const auto currentFrameTime = std::chrono::steady_clock::now();
+                float deltaTime = std::chrono::duration<float>(
+                    currentFrameTime - previousFrameTime).count();
+                previousFrameTime = currentFrameTime;
+                deltaTime = (std::min)(deltaTime, 0.1f);
+
+                if (imguiReady)
+                    ImGuiWrapper::NewFrame();
 
                 // Hotkeys handling
                 bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -154,11 +171,11 @@ int main() {
                     ofn.hwndOwner = hwnd;
                     ofn.lpstrFile = szFile;
                     ofn.nMaxFile = MAX_PATH;
-                    ofn.lpstrFilter = "Model Files\0*.fbx;*.obj\0All\0*.*\0";
+                    ofn.lpstrFilter = "Model Files\0*.fbx;*.obj;*.gltf;*.glb\0All Files\0*.*\0";
                     ofn.Flags = OFN_FILEMUSTEXIST;
                     if (GetOpenFileNameA(&ofn)) {
-                        renderer.LoadModel(szFile);
-                        std::cout << "Loaded model: " << szFile << std::endl;
+                        if (!renderer.LoadModel(szFile))
+                            std::cerr << "Model import failed: " << szFile << std::endl;
                     }
                 }
                 prevCtrlO = curCtrlO;
@@ -174,11 +191,11 @@ int main() {
                     ofn.hwndOwner = hwnd;
                     ofn.lpstrFile = szFile;
                     ofn.nMaxFile = MAX_PATH;
-                    ofn.lpstrFilter = "Image Files\0*.png;*.jpg;*.jpeg;*.dds\0All\0*.*\0";
+                    ofn.lpstrFilter = "Image Files\0*.png;*.jpg;*.jpeg;*.bmp;*.tga\0All Files\0*.*\0";
                     ofn.Flags = OFN_FILEMUSTEXIST;
                     if (GetOpenFileNameA(&ofn)) {
-                        renderer.LoadTexture(szFile);
-                        std::cout << "Loaded texture: " << szFile << std::endl;
+                        if (!renderer.LoadTexture(szFile))
+                            std::cerr << "Texture load failed: " << szFile << std::endl;
                     }
                 }
                 prevCtrlT = curCtrlT;
@@ -191,9 +208,11 @@ int main() {
                 }
                 prevColor = curColor;
 
-               ImGuiWrapper::BeginWindow("Help");
-               ImGuiWrapper::Text("F1 For help");
-               ImGuiWrapper::EndWindow();
+                if (imguiReady) {
+                    ImGuiWrapper::BeginWindow("Help");
+                    ImGuiWrapper::Text("F1 For help");
+                    ImGuiWrapper::EndWindow();
+                }
 
                 // Toggle importer window with Ctrl+I
                 static bool prevCtrlI = false;
@@ -212,16 +231,20 @@ int main() {
                 prevF1 = curF1;
 
                 // Build ImGui windows for this frame BEFORE rendering so DX12Renderer::Render can submit drawdata
-                ImGuiWrapper::RenderImportUI(&renderer);
-                ImGuiWrapper::RenderColorPicker();
-                ImGuiWrapper::RenderControlsWindow();
+                if (imguiReady) {
+                    ImGuiWrapper::RenderImportUI(&renderer);
+                    ImGuiWrapper::RenderColorPicker();
+                    ImGuiWrapper::RenderControlsWindow();
+                }
 
                 // When UI mode is enabled, skip scene interaction (camera updates). Still render scene.
-                if (!g_uiMode) renderer.UpdateCamera(1.0f / 60.0f);
-                renderer.Render();
+                if (!g_uiMode) renderer.UpdateCamera(deltaTime);
+                renderer.Render(deltaTime);
             }
         }
 
+        ImGuiWrapper::Shutdown();
+        g_rendererForResize = nullptr;
         return static_cast<int>(msg.wParam);
     }
     catch (const std::exception& e) {

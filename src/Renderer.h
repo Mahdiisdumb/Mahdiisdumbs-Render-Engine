@@ -1,17 +1,24 @@
 #pragma once
+
+#include <Windows.h>
 #include "Scene.h"
 #include "Camera.h"
-#include <d3dx12/d3d12.h>
+#include <wrl.h>
+#include <directx/d3d12.h>
+#include <dxgi1_6.h>
+#include <directx/d3dx12.h>
+
 class Renderer {
 public:
-    void Init(HWND hwnd);
-    void RenderScene(Scene& scene, Camera& cam);
+    bool Init(HWND hwnd);
+    void RenderScene(Scene& scene, Camera& camera);
     void Shutdown();
-    ID3D12Device* GetDevice() { return device; }
-    ID3D12CommandQueue* GetCommandQueue() { return cmdQueue; }
+
+    ID3D12Device* GetDevice() const { return device.Get(); }
+    ID3D12CommandQueue* GetCommandQueue() const { return commandQueue.Get(); }
+
 private:
-    ID3D12Device* device;
-    ID3D12CommandQueue* cmdQueue;
-    IDXGISwapChain3* swapChain;
-    // More DX12 buffers/pipeline here...
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> commandQueue;
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
 };

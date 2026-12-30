@@ -36,9 +36,6 @@
     <ClCompile Include="src\DX12Renderer.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\assimp_stubs.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\Bone.h">
@@ -71,5 +68,18 @@
     <ClInclude Include="src\Utils.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="shaders\BasicVS.hlsl">
+      <Filter>shaders</Filter>
+    </None>
+    <None Include="shaders\BasicPS.hlsl">
+      <Filter>shaders</Filter>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="shaders">
+      <UniqueIdentifier>{C0F8B9A1-0B5B-4E5A-9D9A-2F4F8F10B12A}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
 </Project>

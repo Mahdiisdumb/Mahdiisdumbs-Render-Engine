@@ -1,36 +1,42 @@
 #pragma once
+
+#include <Windows.h>
 #include <dxgi1_6.h>
+#include <directx/d3d12.h>
 #include <wrl.h>
 #include <DirectXMath.h>
+#include <string>
+
 #include "directx/d3dx12.h"
 #include "Camera.h"
 #include "Model.h"
-using namespace Microsoft::WRL;
-using namespace DirectX;
 
 struct Vertex {
-    XMFLOAT3 position;
-    XMFLOAT4 color;
-    XMFLOAT2 uv;
+    DirectX::XMFLOAT3 position;
+    DirectX::XMFLOAT4 color;
+    DirectX::XMFLOAT2 uv;
 };
 
 struct TransformData {
-    XMFLOAT4X4 worldViewProj;
+    DirectX::XMFLOAT4X4 worldViewProj;
+    DirectX::XMFLOAT4 materialFlags;
+    DirectX::XMFLOAT4 tint;
 };
 
 class DX12Renderer {
 public:
     DX12Renderer() = default;
-    ~DX12Renderer() = default;
+    ~DX12Renderer();
 
     bool Init(HWND hwnd);
-    void Render();
-    void UpdateCamera(float dt);
+    void Render(float deltaTime);
+    bool Resize(UINT newWidth, UINT newHeight);
+    void UpdateCamera(float deltaTime);
 
-    // expose for other systems
-    ID3D12Device* GetDevice() { return device.Get(); }
-    ID3D12GraphicsCommandList* GetCommandList() { return cmdList.Get(); }
-    ID3D12CommandQueue* GetCommandQueue() { return cmdQueue.Get(); }
+    ID3D12Device* GetDevice() const { return device.Get(); }
+    ID3D12GraphicsCommandList* GetCommandList() const { return cmdList.Get(); }
+    ID3D12CommandQueue* GetCommandQueue() const { return cmdQueue.Get(); }
+
     bool LoadModel(const std::string& path);
     bool LoadTexture(const std::string& path);
 
@@ -39,32 +45,39 @@ public:
 
 private:
     void CreateCubeMesh();
-    
+    void WaitForGpu();
+
     HWND mHwnd = nullptr;
+    UINT width = 800;
+    UINT height = 600;
 
-    // DX12 objects
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> cmdQueue;
-    ComPtr<IDXGISwapChain3> swapChain;
-    ComPtr<ID3D12DescriptorHeap> rtvHeap;
-    ComPtr<ID3D12CommandAllocator> cmdAllocator;
-    ComPtr<ID3D12GraphicsCommandList> cmdList;
-    ComPtr<ID3D12Fence> fence;
-    ComPtr<ID3D12PipelineState> pipelineState;
-    ComPtr<ID3D12RootSignature> rootSignature;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> cmdQueue;
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap;
+    Microsoft::WRL::ComPtr<ID3D12Resource> depthBuffer;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> cmdAllocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelineState;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
 
-    // Mesh data
-    ComPtr<ID3D12Resource> vertexBuffer;
-    ComPtr<ID3D12Resource> indexBuffer;
-    ComPtr<ID3D12Resource> constantBuffer;
-    ComPtr<ID3D12DescriptorHeap> srvHeap;
-    D3D12_VERTEX_BUFFER_VIEW vertexBufferView;
-    D3D12_INDEX_BUFFER_VIEW indexBufferView;
+    Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> indexBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> constantBuffer;
+
+    D3D12_VERTEX_BUFFER_VIEW vertexBufferView{};
+    D3D12_INDEX_BUFFER_VIEW indexBufferView{};
     TransformData* pCbData = nullptr;
-    UINT indexCount = 0;
-    float rotationY = 0.0f;
 
+    UINT indexCount = 0;
     UINT rtvDescriptorSize = 0;
+    UINT dsvDescriptorSize = 0;
+    UINT srvDescriptorSize = 0;
     UINT frameIndex = 0;
-    UINT64 fenceValue = 0;
+    UINT64 fenceValue = 1;
+    float rotationY = 0.0f;
+    bool hasTexture = false;
 };

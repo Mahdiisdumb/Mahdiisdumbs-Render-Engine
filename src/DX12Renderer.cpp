@@ -1,67 +1,573 @@
 #include "DX12Renderer.h"
 #include "ImguiWrapper.h"
-#include <stdexcept>
-#include <vector>
+
 #include <d3dcompiler.h>
 #include <Windows.h>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <stdexcept>
+#include <vector>
+#include <cstring>
+#include <cstdio>
+#include <iterator>
+#include <algorithm>
+#include <cmath>
 
 #pragma comment(lib, "d3dcompiler.lib")
 
-// Simple vertex shader
-const char* vertexShader = R"(
-cbuffer TransformBuffer : register(b0) {
-    float4x4 worldViewProj;
-};
+using Microsoft::WRL::ComPtr;
 
-struct VS_INPUT {
-    float3 position : POSITION;
-    float4 color : COLOR;
-    float2 uv : TEXCOORD0;
-};
+static_assert(sizeof(Vertex) == 36, "Vertex input layout offsets assume a 36-byte vertex.");
+static_assert(sizeof(Model::MeshVertex) == sizeof(Vertex), "Imported model vertex layout must match the pipeline.");
+static_assert(sizeof(TransformData) <= 256, "Transform constant data must fit in one aligned CBV allocation.");
 
-struct PS_INPUT {
-    float4 position : SV_POSITION;
-    float4 color : COLOR;
-    float2 uv : TEXCOORD0;
-};
-
-PS_INPUT main(VS_INPUT input) {
-    PS_INPUT output;
-    output.position = mul(float4(input.position, 1.0f), worldViewProj);
-    output.color = input.color;
-    output.uv = input.uv;
-    return output;
+namespace {
+void ThrowIfFailed(HRESULT hr, const char* operation) {
+    if (FAILED(hr)) {
+        char message[256]{};
+        sprintf_s(message, sizeof(message), "%s failed (HRESULT 0x%08lX).", operation, static_cast<unsigned long>(hr));
+        throw std::runtime_error(message);
+    }
 }
-)";
 
-// Move C++ method implementations outside of the shader string
+std::string ReadShader(const wchar_t* filename) {
+    std::vector<std::filesystem::path> candidates;
+    candidates.emplace_back(std::filesystem::current_path() / L"shaders" / filename);
+
+    wchar_t executablePath[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executablePath, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const std::filesystem::path executableDirectory =
+            std::filesystem::path(executablePath).parent_path();
+        candidates.emplace_back(executableDirectory / L"shaders" / filename);
+        candidates.emplace_back(executableDirectory / L".." / L"shaders" / filename);
+    }
+
+    for (const auto& candidate : candidates) {
+        std::ifstream file(candidate, std::ios::binary);
+        if (file) {
+            return std::string(
+                std::istreambuf_iterator<char>(file),
+                std::istreambuf_iterator<char>());
+        }
+    }
+
+    throw std::runtime_error(
+        "Could not find shader file. Expected it in the working directory's shaders folder "
+        "or beside the executable.");
+}
+
+ComPtr<ID3DBlob> CompileShader(const std::string& source, const char* target, const char* label) {
+    ComPtr<ID3DBlob> shader;
+    ComPtr<ID3DBlob> errors;
+
+#if defined(_DEBUG)
+    const UINT flags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+    const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+
+    const HRESULT hr = D3DCompile(
+        source.data(), source.size(), label, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", target, flags, 0, &shader, &errors);
+
+    if (FAILED(hr)) {
+        std::string message = std::string(label) + " compilation failed:\n";
+        if (errors && errors->GetBufferPointer()) {
+            message.append(
+                static_cast<const char*>(errors->GetBufferPointer()),
+                errors->GetBufferSize());
+        }
+        throw std::runtime_error(message);
+    }
+    return shader;
+}
+}
+
+DX12Renderer::~DX12Renderer() {
+    if (cmdQueue && fence)
+        WaitForGpu();
+
+    if (constantBuffer && pCbData) {
+        constantBuffer->Unmap(0, nullptr);
+        pCbData = nullptr;
+    }
+}
+
 bool DX12Renderer::LoadModel(const std::string& path) {
-    if (!model.LoadFBX(path, device.Get(), cmdList.Get())) return false;
-    // If model has a pending texture path, try loading it into GPU
-    if (!model.pendingTexturePath.empty()) {
-        model.LoadTexture(model.pendingTexturePath, device.Get(), cmdList.Get());
+    if (!device || !cmdList) {
+        std::cerr << "Cannot load a model before renderer initialization.\n";
+        return false;
+    }
+
+    if (!model.LoadFBX(path, device.Get(), cmdList.Get()))
+        return false;
+
+    hasTexture = false;
+    if (!model.GetPendingTexturePath().empty()) {
+        hasTexture = LoadTexture(model.GetPendingTexturePath());
+        if (!hasTexture)
+            std::cerr << "Model geometry loaded, but its diffuse texture could not be loaded.\n";
     }
     return true;
 }
 
 bool DX12Renderer::LoadTexture(const std::string& path) {
-    return model.LoadTexture(path, device.Get(), cmdList.Get());
+    if (!device || !cmdQueue || !srvHeap) {
+        std::cerr << "Cannot load a texture before renderer initialization.\n";
+        return false;
+    }
+
+    hasTexture = model.LoadTexture(
+        path, device.Get(), cmdQueue.Get(), srvHeap.Get(), 0, srvDescriptorSize);
+    return hasTexture;
 }
 
-// Simple pixel shader
-const char* pixelShader = R"(
-struct PS_INPUT {
-    float4 position : SV_POSITION;
-    float4 color : COLOR;
-    float2 uv : TEXCOORD0;
-};
+void DX12Renderer::UpdateCamera(float dt) {
+    static bool mouseCaptured = false;
+    static POINT screenCenter{};
 
-float4 main(PS_INPUT input) : SV_TARGET {
-    // For now just output the vertex color (textures not bound yet)
-    return input.color;
+    dt = std::clamp(dt, 0.0f, 0.1f);
+
+    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    const float speed = 3.0f * (shiftDown ? 3.0f : 1.0f);
+
+    if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
+        if (!mouseCaptured) {
+            RECT client{};
+            GetClientRect(mHwnd, &client);
+            POINT center{
+                (client.left + client.right) / 2,
+                (client.top + client.bottom) / 2
+            };
+            ClientToScreen(mHwnd, &center);
+            screenCenter = center;
+            SetCapture(mHwnd);
+            SetCursorPos(screenCenter.x, screenCenter.y);
+            mouseCaptured = true;
+        } else {
+            POINT current{};
+            GetCursorPos(&current);
+            constexpr float sensitivity = 0.0025f;
+            camera.rotation.y += static_cast<float>(current.x - screenCenter.x) * sensitivity;
+            camera.rotation.x += static_cast<float>(current.y - screenCenter.y) * sensitivity;
+            camera.rotation.x = std::clamp(camera.rotation.x, -1.5f, 1.5f);
+            SetCursorPos(screenCenter.x, screenCenter.y);
+        }
+    } else if (mouseCaptured) {
+        ReleaseCapture();
+        mouseCaptured = false;
+    }
+
+    using namespace DirectX;
+    const XMMATRIX rotation = XMMatrixRotationRollPitchYaw(
+        camera.rotation.x, camera.rotation.y, camera.rotation.z);
+    const XMVECTOR forward = XMVector3Normalize(
+        XMVector3TransformNormal(XMVectorSet(0, 0, 1, 0), rotation));
+    const XMVECTOR right = XMVector3Normalize(
+        XMVector3TransformNormal(XMVectorSet(1, 0, 0, 0), rotation));
+
+    XMVECTOR position = XMLoadFloat3(&camera.position);
+    const float distance = speed * dt;
+
+    if (GetAsyncKeyState('W') & 0x8000) position = XMVectorAdd(position, XMVectorScale(forward, distance));
+    if (GetAsyncKeyState('S') & 0x8000) position = XMVectorSubtract(position, XMVectorScale(forward, distance));
+    if (GetAsyncKeyState('A') & 0x8000) position = XMVectorSubtract(position, XMVectorScale(right, distance));
+    if (GetAsyncKeyState('D') & 0x8000) position = XMVectorAdd(position, XMVectorScale(right, distance));
+
+    XMStoreFloat3(&camera.position, position);
 }
-)";
+
+bool DX12Renderer::Init(HWND hwnd) {
+    if (!hwnd)
+        return false;
+
+    mHwnd = hwnd;
+
+#if defined(_DEBUG)
+    {
+        ComPtr<ID3D12Debug> debugController;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController))))
+            debugController->EnableDebugLayer();
+    }
+#endif
+
+    RECT clientRect{};
+    GetClientRect(hwnd, &clientRect);
+    width = static_cast<UINT>(std::max<LONG>(1, clientRect.right - clientRect.left));
+    height = static_cast<UINT>(std::max<LONG>(1, clientRect.bottom - clientRect.top));
+
+    ThrowIfFailed(
+        D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)),
+        "D3D12CreateDevice");
+
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ThrowIfFailed(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&cmdQueue)),
+                  "CreateCommandQueue");
+
+    DXGI_SWAP_CHAIN_DESC1 swapDesc{};
+    swapDesc.Width = width;
+    swapDesc.Height = height;
+    swapDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapDesc.SampleDesc.Count = 1;
+    swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapDesc.BufferCount = 2;
+    swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    ComPtr<IDXGIFactory6> factory;
+    ThrowIfFailed(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+
+    ComPtr<IDXGISwapChain1> swapChain1;
+    ThrowIfFailed(
+        factory->CreateSwapChainForHwnd(
+            cmdQueue.Get(), hwnd, &swapDesc, nullptr, nullptr, &swapChain1),
+        "CreateSwapChainForHwnd");
+    ThrowIfFailed(swapChain1.As(&swapChain), "Query IDXGISwapChain3");
+    frameIndex = swapChain->GetCurrentBackBufferIndex();
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtvHeapDesc.NumDescriptors = 2;
+    ThrowIfFailed(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)),
+                  "Create RTV descriptor heap");
+    rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    auto rtvHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(rtvHeap->GetCPUDescriptorHandleForHeapStart());
+    for (UINT i = 0; i < 2; ++i) {
+        ComPtr<ID3D12Resource> backBuffer;
+        ThrowIfFailed(swapChain->GetBuffer(i, IID_PPV_ARGS(&backBuffer)), "Get swap-chain buffer");
+        device->CreateRenderTargetView(backBuffer.Get(), nullptr, rtvHandle);
+        rtvHandle.Offset(1, rtvDescriptorSize);
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
+    dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsvHeapDesc.NumDescriptors = 1;
+    ThrowIfFailed(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)),
+                  "Create DSV descriptor heap");
+    dsvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+
+    D3D12_CLEAR_VALUE depthClear{};
+    depthClear.Format = DXGI_FORMAT_D32_FLOAT;
+    depthClear.DepthStencil.Depth = 1.0f;
+    depthClear.DepthStencil.Stencil = 0;
+    const D3D12_HEAP_PROPERTIES defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC depthDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        DXGI_FORMAT_D32_FLOAT, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    ThrowIfFailed(
+        device->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear, IID_PPV_ARGS(&depthBuffer)),
+        "Create depth buffer");
+
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    device->CreateDepthStencilView(
+        depthBuffer.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvHeapDesc.NumDescriptors = 16;
+    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ThrowIfFailed(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)),
+                  "Create SRV descriptor heap");
+    srvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)),
+                  "Create fence");
+    fenceValue = 1;
+
+    ThrowIfFailed(
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocator)),
+        "Create command allocator");
+    ThrowIfFailed(
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                  cmdAllocator.Get(), nullptr, IID_PPV_ARGS(&cmdList)),
+        "Create command list");
+    ThrowIfFailed(cmdList->Close(), "Close initial command list");
+
+    // Root parameter 0: per-draw constants. Root parameter 1: pixel-shader texture.
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 1;
+    srvRange.BaseShaderRegister = 0;
+    srvRange.RegisterSpace = 0;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_PARAMETER rootParameters[2]{};
+    rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParameters[0].Descriptor.ShaderRegister = 0;
+    rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParameters[1].DescriptorTable.NumDescriptorRanges = 1;
+    rootParameters[1].DescriptorTable.pDescriptorRanges = &srvRange;
+    rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.ShaderRegister = 0;
+    sampler.RegisterSpace = 0;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    sampler.MipLODBias = 0.0f;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    sampler.MinLOD = 0.0f;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = _countof(rootParameters);
+    rootDesc.pParameters = rootParameters;
+    rootDesc.NumStaticSamplers = 1;
+    rootDesc.pStaticSamplers = &sampler;
+    rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3DBlob> rootErrors;
+    ThrowIfFailed(
+        D3D12SerializeRootSignature(
+            &rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, &rootErrors),
+        "Serialize root signature");
+    ThrowIfFailed(
+        device->CreateRootSignature(
+            0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+            IID_PPV_ARGS(&rootSignature)),
+        "Create root signature");
+
+    const std::string vertexSource = ReadShader(L"BasicVS.hlsl");
+    const std::string pixelSource = ReadShader(L"BasicPS.hlsl");
+    const ComPtr<ID3DBlob> vertexShader = CompileShader(vertexSource, "vs_5_0", "BasicVS.hlsl");
+    const ComPtr<ID3DBlob> pixelShader = CompileShader(pixelSource, "ps_5_0", "BasicPS.hlsl");
+
+    D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12,
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 28,
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
+    };
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = rootSignature.Get();
+    psoDesc.VS = {vertexShader->GetBufferPointer(), vertexShader->GetBufferSize()};
+    psoDesc.PS = {pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
+    psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+    psoDesc.SampleMask = UINT_MAX;
+    psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+    psoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+    psoDesc.DepthStencilState.DepthEnable = TRUE;
+    psoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    psoDesc.InputLayout = {inputLayout, _countof(inputLayout)};
+    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psoDesc.NumRenderTargets = 1;
+    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    psoDesc.SampleDesc.Count = 1;
+    ThrowIfFailed(
+        device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipelineState)),
+        "Create graphics pipeline state");
+
+    CreateCubeMesh();
+
+    const D3D12_HEAP_PROPERTIES uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    const D3D12_RESOURCE_DESC cbDesc =
+        CD3DX12_RESOURCE_DESC::Buffer((sizeof(TransformData) + 255u) & ~255u);
+    ThrowIfFailed(
+        device->CreateCommittedResource(
+            &uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&constantBuffer)),
+        "Create constant buffer");
+
+    ThrowIfFailed(constantBuffer->Map(0, nullptr, reinterpret_cast<void**>(&pCbData)),
+                  "Map constant buffer");
+
+    // Slot zero always contains a valid texture, even when texture sampling is disabled.
+    if (!model.texture.CreateSolidColor(
+            255, 255, 255, 255, device.Get(), cmdQueue.Get(), srvHeap.Get(), 0, srvDescriptorSize)) {
+        throw std::runtime_error("Failed to create fallback white texture.");
+    }
+
+    return true;
+}
+
+
+bool DX12Renderer::Resize(UINT newWidth, UINT newHeight) {
+    if (!swapChain || newWidth == 0 || newHeight == 0)
+        return false;
+    if (newWidth == width && newHeight == height)
+        return true;
+
+    WaitForGpu();
+    depthBuffer.Reset();
+
+    HRESULT hr = swapChain->ResizeBuffers(2, newWidth, newHeight,
+                                          DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    if (FAILED(hr)) {
+        std::cerr << "ResizeBuffers failed (HRESULT 0x"
+                  << std::hex << static_cast<unsigned long>(hr) << std::dec << ").\n";
+        return false;
+    }
+
+    width = newWidth;
+    height = newHeight;
+
+    auto rtvHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(rtvHeap->GetCPUDescriptorHandleForHeapStart());
+    for (UINT index = 0; index < 2; ++index) {
+        ComPtr<ID3D12Resource> backBuffer;
+        hr = swapChain->GetBuffer(index, IID_PPV_ARGS(&backBuffer));
+        if (FAILED(hr))
+            return false;
+        device->CreateRenderTargetView(backBuffer.Get(), nullptr, rtvHandle);
+        rtvHandle.Offset(1, rtvDescriptorSize);
+    }
+
+    D3D12_CLEAR_VALUE depthClear{};
+    depthClear.Format = DXGI_FORMAT_D32_FLOAT;
+    depthClear.DepthStencil.Depth = 1.0f;
+    depthClear.DepthStencil.Stencil = 0;
+
+    const D3D12_HEAP_PROPERTIES defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC depthDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        DXGI_FORMAT_D32_FLOAT, width, height, 1, 1, 1, 0,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+
+    hr = device->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear, IID_PPV_ARGS(&depthBuffer));
+    if (FAILED(hr))
+        return false;
+
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    device->CreateDepthStencilView(
+        depthBuffer.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+    frameIndex = swapChain->GetCurrentBackBufferIndex();
+    return true;
+}
+
+void DX12Renderer::Render(float deltaTime) {
+    if (!device || !cmdList || !swapChain || !pCbData)
+        return;
+
+    deltaTime = std::clamp(deltaTime, 0.0f, 0.1f);
+    rotationY = std::fmod(rotationY + deltaTime * 0.8f, DirectX::XM_2PI);
+
+    using namespace DirectX;
+    const XMMATRIX world = XMMatrixRotationY(rotationY);
+    const XMMATRIX view = camera.GetViewMatrix();
+    const XMMATRIX projection = XMMatrixPerspectiveFovLH(
+        XM_PIDIV4, static_cast<float>(width) / static_cast<float>(height), 0.1f, 1000.0f);
+    const XMMATRIX worldViewProjection = XMMatrixTranspose(world * view * projection);
+    XMStoreFloat4x4(&pCbData->worldViewProj, worldViewProjection);
+    pCbData->materialFlags = {hasTexture ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+    float selectedColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    ImGuiWrapper::GetSelectedColor(selectedColor);
+    pCbData->tint = {
+        selectedColor[0], selectedColor[1], selectedColor[2], selectedColor[3]
+    };
+
+    ThrowIfFailed(cmdAllocator->Reset(), "Reset command allocator");
+    ThrowIfFailed(cmdList->Reset(cmdAllocator.Get(), pipelineState.Get()), "Reset command list");
+
+    frameIndex = swapChain->GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> backBuffer;
+    ThrowIfFailed(swapChain->GetBuffer(frameIndex, IID_PPV_ARGS(&backBuffer)),
+                  "Get current back buffer");
+
+    const CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(
+        rtvHeap->GetCPUDescriptorHandleForHeapStart(), frameIndex, rtvDescriptorSize);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+
+    const auto toRenderTarget = CD3DX12_RESOURCE_BARRIER::Transition(
+        backBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmdList->ResourceBarrier(1, &toRenderTarget);
+
+    constexpr FLOAT clearColor[] = {0.035f, 0.035f, 0.045f, 1.0f};
+    cmdList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+    cmdList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    cmdList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
+
+    const D3D12_VIEWPORT viewport{
+        0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f
+    };
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    cmdList->RSSetViewports(1, &viewport);
+    cmdList->RSSetScissorRects(1, &scissor);
+
+    cmdList->SetGraphicsRootSignature(rootSignature.Get());
+    cmdList->SetPipelineState(pipelineState.Get());
+    ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
+    cmdList->SetDescriptorHeaps(1, heaps);
+    cmdList->SetGraphicsRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress());
+    cmdList->SetGraphicsRootDescriptorTable(1, srvHeap->GetGPUDescriptorHandleForHeapStart());
+
+    if (model.IsLoaded()) {
+        model.Draw(cmdList.Get());
+    } else {
+        cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmdList->IASetVertexBuffers(0, 1, &vertexBufferView);
+        cmdList->IASetIndexBuffer(&indexBufferView);
+        cmdList->DrawIndexedInstanced(indexCount, 1, 0, 0, 0);
+    }
+
+    ImGuiWrapper::Render(cmdList.Get());
+
+    const auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(
+        backBuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    cmdList->ResourceBarrier(1, &toPresent);
+    ThrowIfFailed(cmdList->Close(), "Close render command list");
+
+    ID3D12CommandList* commandLists[] = {cmdList.Get()};
+    cmdQueue->ExecuteCommandLists(1, commandLists);
+    ThrowIfFailed(swapChain->Present(1, 0), "Present");
+
+    const UINT64 submittedFenceValue = fenceValue++;
+    ThrowIfFailed(cmdQueue->Signal(fence.Get(), submittedFenceValue), "Signal frame fence");
+
+    if (fence->GetCompletedValue() < submittedFenceValue) {
+        HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!eventHandle)
+            throw std::runtime_error("Failed to create frame fence event.");
+
+        const HRESULT waitResult = fence->SetEventOnCompletion(submittedFenceValue, eventHandle);
+        if (SUCCEEDED(waitResult))
+            WaitForSingleObject(eventHandle, INFINITE);
+        CloseHandle(eventHandle);
+        ThrowIfFailed(waitResult, "Wait for frame fence");
+    }
+}
+
+void DX12Renderer::WaitForGpu() {
+    if (!cmdQueue || !fence)
+        return;
+
+    const UINT64 value = fenceValue++;
+    if (FAILED(cmdQueue->Signal(fence.Get(), value)))
+        return;
+
+    if (fence->GetCompletedValue() >= value)
+        return;
+
+    HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!eventHandle)
+        return;
+
+    if (SUCCEEDED(fence->SetEventOnCompletion(value, eventHandle)))
+        WaitForSingleObject(eventHandle, INFINITE);
+    CloseHandle(eventHandle);
+}
 
 void DX12Renderer::CreateCubeMesh() {
     // Create cube vertices (pink color)
@@ -149,15 +655,15 @@ void DX12Renderer::CreateCubeMesh() {
         throw std::runtime_error("Failed to create index upload buffer");
     }
 
-    // Copy vertex data
-    void* mappedData;
-    vertexUploadBuffer->Map(0, nullptr, &mappedData);
-    memcpy(mappedData, cubeVertices, sizeof(cubeVertices));
+    // Copy CPU mesh data into temporary upload resources.
+    void* mappedData = nullptr;
+    ThrowIfFailed(vertexUploadBuffer->Map(0, nullptr, &mappedData), "Map cube vertex upload buffer");
+    std::memcpy(mappedData, cubeVertices, sizeof(cubeVertices));
     vertexUploadBuffer->Unmap(0, nullptr);
 
-    // Copy index data
-    indexUploadBuffer->Map(0, nullptr, &mappedData);
-    memcpy(mappedData, cubeIndices, sizeof(cubeIndices));
+    mappedData = nullptr;
+    ThrowIfFailed(indexUploadBuffer->Map(0, nullptr, &mappedData), "Map cube index upload buffer");
+    std::memcpy(mappedData, cubeIndices, sizeof(cubeIndices));
     indexUploadBuffer->Unmap(0, nullptr);
 
     // Record copy commands
@@ -187,19 +693,26 @@ void DX12Renderer::CreateCubeMesh() {
         throw std::runtime_error("Failed to close upload command list");
     }
 
-    // Execute upload
+    // Create synchronization before submitting work so temporary upload resources
+    // remain alive until the GPU has definitely finished reading them.
+    ComPtr<ID3D12Fence> uploadFence;
+    ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&uploadFence)),
+                  "Create cube upload fence");
+
     ID3D12CommandList* lists[] = {uploadCmdList.Get()};
     cmdQueue->ExecuteCommandLists(_countof(lists), lists);
+    ThrowIfFailed(cmdQueue->Signal(uploadFence.Get(), 1), "Signal cube upload fence");
 
-    // Wait for upload to complete
-    ComPtr<ID3D12Fence> uploadFence;
-    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&uploadFence)))) {
-        throw std::runtime_error("Failed to create upload fence");
-    }
+    if (uploadFence->GetCompletedValue() < 1) {
+        HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!eventHandle)
+            throw std::runtime_error("Failed to create cube upload fence event.");
 
-    cmdQueue->Signal(uploadFence.Get(), 1);
-    while (uploadFence->GetCompletedValue() < 1) {
-        Sleep(1);
+        const HRESULT waitResult = uploadFence->SetEventOnCompletion(1, eventHandle);
+        if (SUCCEEDED(waitResult))
+            WaitForSingleObject(eventHandle, INFINITE);
+        CloseHandle(eventHandle);
+        ThrowIfFailed(waitResult, "Wait for cube upload fence");
     }
 
     // Set up views
@@ -212,357 +725,3 @@ void DX12Renderer::CreateCubeMesh() {
     indexBufferView.SizeInBytes = sizeof(cubeIndices);
 }
 
-void DX12Renderer::UpdateCamera(float dt) {
-    // WASD movement with Shift sprint and mouse-look when right button held
-    static bool mouseCaptured = false;
-    static POINT centerPoint = {};
-    static float logTimer = 0.0f;
-
-    float baseSpeed = 3.0f;
-    bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    float speed = baseSpeed * (shiftDown ? 3.0f : 1.0f);
-
-    // Mouse capture & look
-    if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
-        if (!mouseCaptured) {
-            SetCapture(mHwnd);
-            RECT r;
-            GetWindowRect(mHwnd, &r);
-            centerPoint.x = (r.left + r.right) / 2;
-            centerPoint.y = (r.top + r.bottom) / 2;
-            SetCursorPos(centerPoint.x, centerPoint.y);
-            mouseCaptured = true;
-            std::cout << "Mouse captured for look\n";
-        } else {
-            POINT cur; GetCursorPos(&cur);
-            float dx = float(cur.x - centerPoint.x);
-            float dy = float(cur.y - centerPoint.y);
-            const float sensitivity = 0.0025f;
-            camera.rotation.y += dx * sensitivity;
-            camera.rotation.x += dy * sensitivity;
-            if (camera.rotation.x > 1.5f) camera.rotation.x = 1.5f;
-            if (camera.rotation.x < -1.5f) camera.rotation.x = -1.5f;
-            // keep cursor centered
-            SetCursorPos(centerPoint.x, centerPoint.y);
-        }
-    } else if (mouseCaptured) {
-        ReleaseCapture();
-        mouseCaptured = false;
-        std::cout << "Mouse released\n";
-    }
-
-    // Movement relative to camera orientation
-    XMMATRIX rot = XMMatrixRotationRollPitchYaw(camera.rotation.x, camera.rotation.y, camera.rotation.z);
-    XMVECTOR forward = XMVector3TransformNormal(XMVectorSet(0, 0, 1, 0), rot);
-    XMVECTOR right = XMVector3TransformNormal(XMVectorSet(1, 0, 0, 0), rot);
-    XMVECTOR pos = XMLoadFloat3(&camera.position);
-    bool moved = false;
-    if (GetAsyncKeyState('W') & 0x8000) { pos = XMVectorAdd(pos, XMVectorScale(forward, speed * dt)); moved = true; }
-    if (GetAsyncKeyState('S') & 0x8000) { pos = XMVectorSubtract(pos, XMVectorScale(forward, speed * dt)); moved = true; }
-    if (GetAsyncKeyState('A') & 0x8000) { pos = XMVectorSubtract(pos, XMVectorScale(right, speed * dt)); moved = true; }
-    if (GetAsyncKeyState('D') & 0x8000) { pos = XMVectorAdd(pos, XMVectorScale(right, speed * dt)); moved = true; }
-    XMStoreFloat3(&camera.position, pos);
-
-    // Verbose periodic logging (once per second)
-    logTimer += dt;
-    if (logTimer >= 1.0f) {
-        logTimer = 0.0f;
-        std::cout << "Camera pos: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z
-                  << " rot: " << camera.rotation.x << ", " << camera.rotation.y << ", " << camera.rotation.z
-                  << " mouseCaptured=" << (mouseCaptured?1:0) << " shift=" << (shiftDown?1:0) << " moved=" << (moved?1:0) << std::endl;
-    }
-}
-
-bool DX12Renderer::Init(HWND hwnd) {
-    mHwnd = hwnd;
-
-#if defined(_DEBUG)
-    // Enable D3D12 debug layer when available to get more validation messages
-    {
-        ComPtr<ID3D12Debug> debugController;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)))) {
-            debugController->EnableDebugLayer();
-        }
-    }
-#endif
-
-    // 1. Create device
-    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
-        throw std::runtime_error("Failed to create D3D12 device");
-    }
-
-    // 2. Create command queue
-    D3D12_COMMAND_QUEUE_DESC cqDesc = {};
-    cqDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    cqDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
-    if (FAILED(device->CreateCommandQueue(&cqDesc, IID_PPV_ARGS(&cmdQueue)))) {
-        throw std::runtime_error("Failed to create command queue");
-    }
-
-    // 3. Swap chain
-    DXGI_SWAP_CHAIN_DESC1 scDesc = {};
-    scDesc.BufferCount = 2;
-    scDesc.Width = 800;
-    scDesc.Height = 600;
-    scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scDesc.SampleDesc.Count = 1;
-
-    ComPtr<IDXGIFactory6> factory;
-    CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-
-    ComPtr<IDXGISwapChain1> tempSwap;
-    if (FAILED(factory->CreateSwapChainForHwnd(
-        cmdQueue.Get(), mHwnd, &scDesc, nullptr, nullptr, &tempSwap))) {
-        throw std::runtime_error("Failed to create swap chain");
-    }
-
-    tempSwap.As(&swapChain);
-    frameIndex = swapChain->GetCurrentBackBufferIndex();
-
-    // 4. RTV descriptor heap
-    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-    rtvHeapDesc.NumDescriptors = 2;
-    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    if (FAILED(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)))) {
-        throw std::runtime_error("Failed to create RTV heap");
-    }
-
-    rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-
-    // 4b. Create RTVs for swap chain buffers
-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(rtvHeap->GetCPUDescriptorHandleForHeapStart());
-    for (UINT i = 0; i < 2; ++i) {
-        ComPtr<ID3D12Resource> buffer;
-        if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&buffer)))) {
-            throw std::runtime_error("Failed to get swap chain buffer");
-        }
-        device->CreateRenderTargetView(buffer.Get(), nullptr, rtvHandle);
-        rtvHandle.Offset(1, rtvDescriptorSize);
-    }
-
-    // 5. Fence for synchronization
-    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-        throw std::runtime_error("Failed to create fence");
-    }
-    fenceValue = 1;
-
-    // 6. Command allocator & command list
-    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocator)))) {
-        throw std::runtime_error("Failed to create command allocator");
-    }
-
-    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocator.Get(), nullptr, IID_PPV_ARGS(&cmdList)))) {
-        throw std::runtime_error("Failed to create command list");
-    }
-
-    cmdList->Close(); // Close initially
-
-    // 7. Create root signature with constant buffer
-    D3D12_ROOT_PARAMETER rootParam = {};
-    rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParam.Descriptor.ShaderRegister = 0;
-    rootParam.Descriptor.RegisterSpace = 0;
-    rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-
-    D3D12_ROOT_SIGNATURE_DESC rootSigDesc = {};
-    rootSigDesc.NumParameters = 1;
-    rootSigDesc.pParameters = &rootParam;
-    rootSigDesc.NumStaticSamplers = 0;
-    rootSigDesc.pStaticSamplers = nullptr;
-    rootSigDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-    ComPtr<ID3DBlob> signature;
-    ComPtr<ID3DBlob> error;
-    if (FAILED(D3D12SerializeRootSignature(&rootSigDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &error))) {
-        throw std::runtime_error("Failed to serialize root signature");
-    }
-
-    if (FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&rootSignature)))) {
-        throw std::runtime_error("Failed to create root signature");
-    }
-
-    // 8. Compile shaders
-    ComPtr<ID3DBlob> vsBlob, psBlob;
-    ComPtr<ID3DBlob> vsError, psError;
-    UINT compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-
-    if (FAILED(D3DCompile(vertexShader, strlen(vertexShader), nullptr, nullptr, nullptr, 
-        "main", "vs_5_0", compileFlags, 0, &vsBlob, &vsError))) {
-        std::string errMsg = "Vertex shader compile error: ";
-        if (vsError) {
-            errMsg += (const char*)vsError->GetBufferPointer();
-        }
-        throw std::runtime_error(errMsg);
-    }
-
-    if (FAILED(D3DCompile(pixelShader, strlen(pixelShader), nullptr, nullptr, nullptr,
-        "main", "ps_5_0", compileFlags, 0, &psBlob, &psError))) {
-        std::string errMsg = "Pixel shader compile error: ";
-        if (psError) {
-            errMsg += (const char*)psError->GetBufferPointer();
-        }
-        throw std::runtime_error(errMsg);
-    }
-
-    // 9. Create pipeline state
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
-    psoDesc.pRootSignature = rootSignature.Get();
-    psoDesc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
-    psoDesc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
-    psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-    psoDesc.SampleMask = UINT_MAX;
-    psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-    psoDesc.DepthStencilState.DepthEnable = FALSE;
-    psoDesc.DepthStencilState.StencilEnable = FALSE;
-
-    // Input layout
-    D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-    };
-    psoDesc.InputLayout = {inputLayout, _countof(inputLayout)};
-    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.NumRenderTargets = 1;
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    psoDesc.SampleDesc.Count = 1;
-
-    if (FAILED(device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipelineState)))) {
-        throw std::runtime_error("Failed to create pipeline state");
-    }
-
-    // 10. Create cube mesh
-    CreateCubeMesh();
-
-    // 11. Create constant buffer
-    D3D12_HEAP_PROPERTIES cbHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-    D3D12_RESOURCE_DESC cbDesc = CD3DX12_RESOURCE_DESC::Buffer((sizeof(TransformData) + 255) & ~255);
-    
-    if (FAILED(device->CreateCommittedResource(
-        &cbHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &cbDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        nullptr,
-        IID_PPV_ARGS(&constantBuffer)))) {
-        throw std::runtime_error("Failed to create constant buffer");
-    }
-
-    // Map the constant buffer and keep it mapped
-    if (FAILED(constantBuffer->Map(0, nullptr, (void**)&pCbData))) {
-        throw std::runtime_error("Failed to map constant buffer");
-    }
-
-    // Create SRV heap for textures
-    D3D12_DESCRIPTOR_HEAP_DESC srvDesc = {};
-    srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvDesc.NumDescriptors = 16;
-    srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)))) {
-        throw std::runtime_error("Failed to create SRV heap");
-    }
-
-    return true;
-}
-
-void DX12Renderer::Render() {
-    // Clear color - Black background
-    static const FLOAT clearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
-
-    // Update rotation
-    rotationY += 0.02f;
-    if (rotationY > XM_2PI) rotationY -= XM_2PI;
-
-    // Create rotation matrix
-    XMMATRIX rotMatrix = XMMatrixRotationY(rotationY);
-    XMMATRIX viewMatrix = camera.GetViewMatrix();
-    XMMATRIX projMatrix = XMMatrixPerspectiveFovLH(XM_PIDIV4, 800.0f / 600.0f, 0.1f, 100.0f);
-    XMMATRIX worldViewProj = XMMatrixMultiply(rotMatrix, XMMatrixMultiply(viewMatrix, projMatrix));
-    
-    // Transpose for shader (row-major to column-major)
-    worldViewProj = XMMatrixTranspose(worldViewProj);
-    XMStoreFloat4x4(&pCbData->worldViewProj, worldViewProj);
-
-    cmdAllocator->Reset();
-    cmdList->Reset(cmdAllocator.Get(), nullptr);
-
-    // Get the current back buffer
-    frameIndex = swapChain->GetCurrentBackBufferIndex();
-    ComPtr<ID3D12Resource> backBuffer;
-    swapChain->GetBuffer(frameIndex, IID_PPV_ARGS(&backBuffer));
-
-    // Get RTV handle for current frame
-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(rtvHeap->GetCPUDescriptorHandleForHeapStart(), frameIndex, rtvDescriptorSize);
-
-    CD3DX12_RESOURCE_BARRIER barrier1 = CD3DX12_RESOURCE_BARRIER::Transition(
-        backBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    cmdList->ResourceBarrier(1, &barrier1);
-
-    cmdList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
-
-    // Set pipeline state and render target
-    cmdList->SetPipelineState(pipelineState.Get());
-    cmdList->SetGraphicsRootSignature(rootSignature.Get());
-    
-    D3D12_VIEWPORT viewport = CD3DX12_VIEWPORT(0.0f, 0.0f, 800.0f, 600.0f);
-    cmdList->RSSetViewports(1, &viewport);
-    
-    D3D12_RECT scissorRect = CD3DX12_RECT(0, 0, 800, 600);
-    cmdList->RSSetScissorRects(1, &scissorRect);
-    
-    cmdList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
-
-    // Set constant buffer
-    cmdList->SetGraphicsRootConstantBufferView(0, constantBuffer->GetGPUVirtualAddress());
-    // Bind SRV heap for textures if available
-    if (srvHeap) {
-        ID3D12DescriptorHeap* heaps[] = { srvHeap.Get() };
-        cmdList->SetDescriptorHeaps(_countof(heaps), heaps);
-    }
-
-    // Render cube
-    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    cmdList->IASetVertexBuffers(0, 1, &vertexBufferView);
-    cmdList->IASetIndexBuffer(&indexBufferView);
-    cmdList->DrawIndexedInstanced(indexCount, 1, 0, 0, 0);
-
-    // Render ImGui draw data into the same command list (safe no-op if ImGui not initialized)
-    // ImGuiWrapper::Render requires an ID3D12GraphicsCommandList*; pass raw pointer
-    ::ImGuiWrapper::Render(cmdList.Get());
-
-    CD3DX12_RESOURCE_BARRIER barrier2 = CD3DX12_RESOURCE_BARRIER::Transition(
-        backBuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-    cmdList->ResourceBarrier(1, &barrier2);
-
-    cmdList->Close();
-    ID3D12CommandList* lists[] = {cmdList.Get()};
-    cmdQueue->ExecuteCommandLists(_countof(lists), lists);
-
-    // Present and sync
-    if (FAILED(swapChain->Present(1, 0))) {
-        throw std::runtime_error("Failed to present");
-    }
-
-    // Wait for GPU to finish
-    UINT64 lastFenceValue = fenceValue;
-    if (FAILED(cmdQueue->Signal(fence.Get(), lastFenceValue))) {
-        throw std::runtime_error("Failed to signal fence");
-    }
-    fenceValue++;
-
-    if (fence->GetCompletedValue() < lastFenceValue) {
-        HANDLE fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        if (fenceEvent == nullptr) {
-            throw std::runtime_error("Failed to create fence event");
-        }
-        if (FAILED(fence->SetEventOnCompletion(lastFenceValue, fenceEvent))) {
-            CloseHandle(fenceEvent);
-            throw std::runtime_error("Failed to set fence event");
-        }
-        WaitForSingleObject(fenceEvent, INFINITE);
-        CloseHandle(fenceEvent);
-    }
-}

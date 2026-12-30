@@ -22,7 +22,7 @@
 #include "../imgui.h"      // IMGUI_IMPL_API
 #ifndef IMGUI_DISABLE
 #include <dxgiformat.h> // DXGI_FORMAT
-#include <d3d12.h>      // D3D12_CPU_DESCRIPTOR_HANDLE
+#include <directx/d3d12.h> // D3D12_CPU_DESCRIPTOR_HANDLE
 
 // Clang/GCC warnings with -Weverything
 #if defined(__clang__)

@@ -1,6 +1,6 @@
 #pragma once
 #include <Windows.h>
-#include <d3d12.h>
+#include <directx/d3d12.h>
 
 class DX12Renderer; // forward declaration for UI helpers
 
@@ -19,6 +19,7 @@ public:
     static void RenderImportUI(DX12Renderer* renderer);
     static void RenderColorPicker();
     static void RenderControlsWindow();
+    static void GetSelectedColor(float outColor[4]);
     static bool g_showImportWindow;
     static bool g_showColorPicker;
     static bool g_showControlsWindow;

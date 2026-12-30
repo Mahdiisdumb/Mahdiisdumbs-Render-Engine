@@ -1,28 +1,33 @@
-*.suo
+# Visual Studio
+.vs/
 *.user
-*.userosscache
-*.sln.docstates
-bin/
+*.suo
+*.VC.db
+*.VC.VC.opendb
+
+# Build output
 Debug/
 Release/
 x64/
 x86/
-*.obj
-*.exe
+Win32/
+[Bb]uild/
+out/
+
+# Debug artifacts
 *.pdb
 *.ilk
-*.log
-CMakeFiles/
-CMakeCache.txt
-cmake_install.cmake
-Makefile
-libs/fbxsdk/lib/
-libs/fbxsdk/bin/s)
-libs/imgui/*.obj
-libs/imgui/*.exe
-*.tmp
-*.temp
-Thumbs.db
-.DS_Store
-.vs/
+*.obj
+*.pch
+*.idb
+*.tlog/
+*.lastbuildstate
+crash.dmp
+
+# Runtime/editor state
 imgui.ini
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
